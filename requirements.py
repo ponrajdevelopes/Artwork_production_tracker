@@ -1,4 +1,0 @@
-streamlit
-pymongo
-pandas
-openpyxl
