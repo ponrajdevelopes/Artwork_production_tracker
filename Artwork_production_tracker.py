@@ -1,8 +1,10 @@
 """Artwork Production Tracker - simple Flask app.
-Run:  pip install flask openpyxl   then   python3 Artwork_production_tracker.py   and open http://127.0.0.1:5000
-First login: admin / admin123  (change it on the Team page).
+Run locally:  pip install flask openpyxl   then   python3 Artwork_production_tracker.py   and open http://127.0.0.1:5000
+Web host (e.g. PythonAnywhere): point the WSGI file at  `app`  from this module. See DEPLOY_PYTHONANYWHERE.md.
+First login: admin / admin123  (change it on the Team page straight away).
+Data lives in production.db next to this file. Download a copy any time with Team > Download Backup.
 """
-import io, json, math, sqlite3, datetime as dt
+import io, json, math, os, secrets, sqlite3, tempfile, datetime as dt
 from functools import wraps
 from flask import Flask, session, request, redirect, url_for, render_template, flash, send_file
 from jinja2 import DictLoader
@@ -10,9 +12,28 @@ from markupsafe import Markup
 from openpyxl import Workbook
 from werkzeug.security import generate_password_hash, check_password_hash
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB = os.path.join(BASE_DIR, "production.db")  # always next to this file, wherever the app is started from
+
+
+def load_secret_key():
+    """Secret key for login sessions: SECRET_KEY env var, or a random key saved once in secret.key."""
+    if os.environ.get("SECRET_KEY"):
+        return os.environ["SECRET_KEY"]
+    path = os.path.join(BASE_DIR, "secret.key")
+    if not os.path.exists(path):
+        with open(path, "w") as fh:
+            fh.write(secrets.token_hex(32))
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    with open(path) as fh:
+        return fh.read().strip()
+
+
 app = Flask(__name__)
-app.secret_key = "change-this-to-any-long-random-text"
-DB = "production.db"
+app.secret_key = load_secret_key()
 DAY_HOURS = 8.0  # 100% productivity = this many hours of standard work
 LEAVE_TYPES = ["Personal Leave", "Office Holiday", "Optional Holiday"]
 
@@ -102,7 +123,7 @@ def login():
         u = c.execute("SELECT * FROM users WHERE username=?", (request.form["username"].strip(),)).fetchone()
         c.close()
         if u and check_password_hash(u["pw"], request.form["password"]):
-            session.update(uid=u["id"], name=u["name"], role=u["role"])
+            session.update(uid=u["id"], name=u["name"], role=u["role"], weak=(u["role"] == "admin" and request.form["password"] == "admin123"))
             return redirect(url_for("dashboard" if u["role"] == "admin" else "workspace"))
         flash("Wrong username or password.")
     return render_template("login.html")
@@ -579,6 +600,24 @@ def dashboard():
                            today=t.isoformat(), due_default=(t + dt.timedelta(days=7)).isoformat())
 
 
+@app.route("/backup")
+@login_required(admin=True)
+def backup():
+    """Download a consistent copy of the whole database."""
+    fd, tmp = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    try:
+        src, dst = sqlite3.connect(DB), sqlite3.connect(tmp)
+        src.backup(dst)
+        src.close(); dst.close()
+        with open(tmp, "rb") as fh:
+            data = io.BytesIO(fh.read())
+    finally:
+        os.remove(tmp)
+    return send_file(data, as_attachment=True, mimetype="application/octet-stream",
+                     download_name=f"production_backup_{dt.date.today().isoformat()}.db")
+
+
 @app.route("/team", methods=["GET", "POST"])
 @login_required(admin=True)
 def team():
@@ -618,6 +657,8 @@ def team_edit(uid):
                 c.commit(); c.close()
                 if uid == session["uid"]:
                     session.update(name=name, role=role)
+                    if request.form.get("password") and request.form["password"] != "admin123":
+                        session.pop("weak", None)
                 flash("User updated.")
                 return redirect(url_for("team"))
             except sqlite3.IntegrityError:
@@ -1042,7 +1083,7 @@ table.wkt{min-width:880px}table.wkt th,table.wkt td{text-align:center;vertical-a
 <a href="{{ url_for('entry') }}" class="{% if ep == 'entry' %}on{% endif %}">My entries</a>
 {% if session.role == 'admin' %}<a href="{{ url_for('admin') }}" class="{% if ep == 'admin' %}on{% endif %}">Team report</a><a href="{{ url_for('team') }}" class="{% if ep in ('team', 'team_edit') %}on{% endif %}">Team</a><a href="{{ url_for('categories') }}" class="{% if ep == 'categories' %}on{% endif %}">Categories</a>{% endif %}
 <a href="{{ url_for('logout') }}">Log out ({{ session.name }})</a></nav>{% endif %}</div></header>
-<main>{% for m in get_flashed_messages() %}<div class="msg">{{ m }}</div>{% endfor %}{% block body %}{% endblock %}</main><div class="foot"><span class="wm">Developed by Ponraj</span>{% if session.uid %}<img class="corner" src="{{ url_for('static', filename='newgenlogo.png') }}" alt="Newgen KnowledgeWorks">{% endif %}</div></body></html>"""
+<main>{% if session.weak %}<div class="msg" style="background:#fef3c7;border-color:#fcd34d;color:#92400e">Security warning: you are still using the default admin password. Change it now on the Team page (the &#9998; button next to your name).</div>{% endif %}{% for m in get_flashed_messages() %}<div class="msg">{{ m }}</div>{% endfor %}{% block body %}{% endblock %}</main><div class="foot"><span class="wm">Developed by Ponraj</span>{% if session.uid %}<img class="corner" src="{{ url_for('static', filename='newgenlogo.png') }}" alt="Newgen KnowledgeWorks">{% endif %}</div></body></html>"""
 
 LOGIN = """{% extends 'base.html' %}{% block body %}<div style="text-align:center;margin-top:2rem"><img src="{{ url_for('static', filename='newgenlogo.png') }}" alt="Newgen KnowledgeWorks" style="width:240px;max-width:80%;mix-blend-mode:multiply"></div>
 <div class="card" style="max-width:360px;margin:1rem auto 3rem">
@@ -1109,6 +1150,9 @@ ADMIN = """{% extends 'base.html' %}{% block body %}
 {% endblock %}"""
 
 TEAM = """{% extends 'base.html' %}{% block body %}<h1>Team</h1>
+<div class="card" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.8rem"><div><b>Backup</b>
+<div class="sub">Download a copy of the whole database (users, entries, projects, remarks and categories). Keep the file private.</div></div>
+<a class="btn" href="{{ url_for('backup') }}">&#8595; Download Backup</a></div>
 <form method="post" class="card"><div class="row"><label>Full name<input name="name" required></label>
 <label>Username<input name="username" required></label><label>Password<input name="password" required></label>
 <label>Role<select name="role"><option value="member">Member</option><option value="admin">Admin</option></select></label></div>
@@ -1351,6 +1395,7 @@ def short_date(v):
 app.jinja_env.globals.update(fmt=lambda v: f"{v:,.0f}", sd=short_date, dflag=dflag, initials=initials_of, artlabel=lambda a: a if a else "YTC",
                              pcolor=lambda i: PERF_COLORS[(i or 0) % len(PERF_COLORS)])
 
+init_db()  # create the tables on start-up (also when a web host imports this file)
+
 if __name__ == "__main__":
-    init_db()
-    app.run(debug=True)
+    app.run(debug=os.environ.get("FLASK_DEBUG") == "1")
